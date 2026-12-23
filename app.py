@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 import streamlit as st
 
 import bible
-from store import LEVELS, MIN_PASSWORD, Problem, Store
+from store import LEVELS, MIN_PASSWORD, Problem, Store, clean_tag
 
 TIMEZONE = "Asia/Manila"
 DEFAULT_START = "2027-01-01"  # First day of the yearly reading plan
@@ -161,6 +161,7 @@ def reading_card(kind, day, done):
         elif st.button("Mark as finished", key=f"{kind}_done_{day}", type="primary", width="stretch"):
             db.set_done(kind, me["id"], day, True)
             finish("Marked as finished.")
+        tag_box("reading", day)
 
 
 def progress(done, start):
@@ -178,7 +179,7 @@ def start_form(kind, start, save):
             "Clear everyone's finished days, plus the readers, questions and answers"
         clear = st.checkbox(text)
         if st.form_submit_button("Save start date"):
-            st.session_state.pop(f"{kind}_date", None)
+            st.session_state["next_values"] = {f"{kind}_date": None}
             attempt(lambda: save(value.isoformat(), clear), "Start date saved.")
 
 
@@ -188,6 +189,26 @@ def person_select(label, people, key, chosen=None):
     return st.selectbox(label, ids, format_func=names.get, key=key, index=ids.index(chosen) if chosen in ids else 0)
 
 
+def save_tags(kind, item_id, key):
+    try:
+        st.session_state[key] = db.set_tags(me["id"], kind, item_id, st.session_state[key])
+    except Problem as problem:
+        st.session_state[key] = [t["name"] for t in db.tagged(me["id"]) if (t["kind"], t["item_id"]) == (kind, item_id)]
+        st.session_state["flash"] = str(problem)
+
+
+def tag_box(kind, item_id):
+    """Lets the signed-in person add their own tags to any item."""
+    mine = ITEM_TAGS.get((kind, item_id), [])
+    key = f"tags_{kind}_{item_id}"
+    with st.popover("My tags", icon=":material/sell:"):
+        st.multiselect("Choose a tag, or type a new one and press Enter", MY_TAGS, default=mine, accept_new_options=True,
+                       key=key, on_change=save_tags, args=(kind, item_id, key), placeholder="Add a tag")
+        st.caption("Only you can see your tags.")
+    if mine:
+        st.caption("Tags: " + ", ".join(esc(t) for t in mine))
+
+
 # Pages
 def home():
     st.title(f"Hello, {esc(me['name'])}")
@@ -195,11 +216,17 @@ def home():
     if me["level"] == "admin" and not db.online:
         st.warning("This is running on a test file, not the online database. Online, the data can be erased when the app restarts. See the README file.")
     for page, detail in (("study", "Your own yearly reading and private notes"),
-                         ("reading", "The reading we do together"),
-                         ("worship", "Our weekly topic, parts and materials")):
+                         ("reading", "The reading we do together")):
         with st.container(border=True):
             st.page_link(PAGES[page], width="stretch")
             st.caption(detail)
+    with st.container(border=True):
+        st.markdown("**Family Worship**")
+        for page in ("worship", "topics", "tasks"):
+            st.page_link(PAGES[page], width="stretch")
+    with st.container(border=True):
+        st.page_link(PAGES["tags"], width="stretch")
+        st.caption("Everything you tagged, in one place")
     mine = []
     start = date.fromisoformat(db.family_start(DEFAULT_START))
     if start <= today() <= bible.day_date(start, bible.DAYS):
@@ -216,6 +243,18 @@ def home():
         st.subheader("Your parts")
         for line in mine:
             st.markdown(f"- {line}")
+    my_tasks = [t for t in db.tasks() if t["user_id"] == me["id"] and not t["done_on"]]
+    if my_tasks:
+        st.subheader("Your tasks")
+        for t in my_tasks:
+            st.markdown(f"- {esc(t['title'])}, {due_text(t)}")
+
+
+def due_text(task):
+    if task["done_on"]:
+        return f"done on {day_text(task['done_on'])}"
+    late = " (late)" if task["due"] < today().isoformat() else ""
+    return f"due {day_text(task['due'])}{late}"
 
 
 def study():
@@ -233,10 +272,13 @@ def study():
         with st.form("new_note", clear_on_submit=False):
             title = st.text_input("Title", key="note_title")
             body = st.text_area("Note", key="note_body")
+            tags = st.multiselect("Tags", MY_TAGS, accept_new_options=True, key="note_tags", placeholder="Choose or type a tag")
             if st.form_submit_button("Save note", type="primary"):
                 def save():
-                    db.save_note(me["id"], title, body, today().isoformat())
-                    st.session_state["clear_keys"] = ["note_title", "note_body"]
+                    names = [clean_tag(t) for t in tags]
+                    note_id = db.save_note(me["id"], title, body, today().isoformat())
+                    db.set_tags(me["id"], "note", note_id, names)
+                    st.session_state["next_values"] = {"note_title": "", "note_body": "", "note_tags": []}
                 attempt(save, "Note saved.")
         for n in db.notes(me["id"]):
             with st.expander(f"{esc(n['title'])} ({day_text(n['created'])})"):
@@ -245,6 +287,7 @@ def study():
                     new_body = st.text_area("Note", value=n["body"])
                     if st.form_submit_button("Save changes"):
                         attempt(lambda: db.save_note(me["id"], new_title, new_body, "", n["id"]), "Note saved.")
+                tag_box("note", n["id"])
                 if st.button("Delete note", key=f"note_delete_{n['id']}"):
                     attempt(lambda: db.delete_note(me["id"], n["id"]), "Note deleted.")
     if grown_up:
@@ -323,6 +366,7 @@ def reading():
                 body = st.text_area("Your answer", value=own, height=80)
                 if st.form_submit_button("Save answer"):
                     attempt(lambda: db.save_answer(item["id"], me["id"], body), "Answer saved.")
+            tag_box("question", item["id"])
             if grown_up and st.button("Delete question and answers", key=f"question_{item['id']}"):
                 attempt(lambda: db.delete_question(item["id"]), "Question deleted.")
     if grown_up:
@@ -352,7 +396,7 @@ def worship_form(key, people, held_on, item=None):
                     "Family Worship saved.")
 
 
-def worship_card(w, people):
+def worship_card(w, people, tasks):
     with st.container(border=True):
         st.subheader(esc(w["topic"]))
         st.markdown(f"{day_text(w['held_on'])}. Leader: {esc(w['leader'] or 'Not set')}")
@@ -369,6 +413,13 @@ def worship_card(w, people):
             text.link_button(esc(m["title"]), m["url"], icon=":material/open_in_new:", width="stretch")
             if grown_up and button.button("Remove", key=f"material_{m['id']}"):
                 attempt(lambda: db.delete_material(m["id"]), "Material removed.")
+            tag_box("material", m["id"])
+        for t in tasks:
+            if t["worship_id"] == w["id"]:
+                line = f"Task: {esc(t['title'])}, {esc(t['name'])}, {due_text(t)}"
+                st.markdown(f"**{line}**" if t["user_id"] == me["id"] else line)
+        st.divider()
+        tag_box("worship", w["id"])
         if not grown_up:
             return
         with st.expander("Edit"):
@@ -389,7 +440,8 @@ def worship_card(w, people):
 
 
 def worship():
-    st.title("Family Worship")
+    st.title("Family Worship Schedule")
+    tasks = db.tasks()
     people = db.users(active_only=True)
     sessions = db.worship()
     now = today().isoformat()
@@ -400,7 +452,7 @@ def worship():
         if not upcoming:
             st.info("Nothing scheduled yet.")
         for w in upcoming:
-            worship_card(w, people)
+            worship_card(w, people, tasks)
         if grown_up:
             with st.expander("Schedule Family Worship", expanded=not upcoming):
                 newest = date.fromisoformat(sessions[-1]["held_on"]) + timedelta(days=7) if sessions else today()
@@ -409,7 +461,189 @@ def worship():
         if not past:
             st.caption("No past sessions yet.")
         for w in past:
-            worship_card(w, people)
+            worship_card(w, people, tasks)
+
+
+def topics_page():
+    st.title("Suggested Topics")
+    st.caption("Anyone in the family can suggest a topic for Family Worship.")
+    with st.form("new_topic"):
+        title = st.text_input("Topic", key="topic_title")
+        reason = st.text_area("Why this topic? (optional)", key="topic_reason")
+        url = st.text_input("Link (optional)", key="topic_url", placeholder="https://www.jw.org/")
+        if st.form_submit_button("Suggest topic", type="primary"):
+            def save():
+                db.add_topic(me["id"], title, reason, url, today().isoformat())
+                st.session_state["next_values"] = {"topic_title": "", "topic_reason": "", "topic_url": ""}
+            attempt(save, "Topic suggested.")
+    people = db.users(active_only=True)
+    topics = db.topics()
+    waiting = [t for t in topics if not t["worship_id"]]
+    used = [t for t in topics if t["worship_id"]]
+    waiting_tab, used_tab = st.tabs(["Suggested", "Scheduled"])
+    with waiting_tab:
+        if not waiting:
+            st.caption("No suggestions yet.")
+        for t in waiting:
+            with st.container(border=True):
+                st.subheader(esc(t["title"]))
+                st.caption(f"Suggested by {esc(t['name'])} on {day_text(t['created'])}")
+                if t["reason"]:
+                    st.markdown(esc(t["reason"]))
+                if t["url"]:
+                    st.link_button("Open link", t["url"], icon=":material/open_in_new:")
+                tag_box("topic", t["id"])
+                if grown_up:
+                    with st.expander("Schedule this topic"):
+                        with st.form(f"topic_{t['id']}"):
+                            when = st.date_input("Date", value=today(), key=f"topic_date_{t['id']}")
+                            leader = person_select("Leader", people, f"topic_leader_{t['id']}", me["id"])
+                            if st.form_submit_button("Add to schedule"):
+                                attempt(lambda: db.schedule_topic(t["id"], when.isoformat(), leader), "Topic scheduled.")
+                if (grown_up or t["user_id"] == me["id"]) and st.button("Delete suggestion", key=f"topic_delete_{t['id']}"):
+                    attempt(lambda: db.delete_topic(t["id"]), "Suggestion deleted.")
+    with used_tab:
+        if not used:
+            st.caption("No suggested topic is scheduled yet.")
+        for t in used:
+            with st.container(border=True):
+                st.markdown(f"**{esc(t['title'])}**")
+                st.caption(f"Suggested by {esc(t['name'])}. Scheduled for {day_text(t['held_on'])}.")
+                tag_box("topic", t["id"])
+
+
+def task_form(key, people, sessions, item=None):
+    by_id = {w["id"]: f"{day_text(w['held_on'])}: {w['topic']}" for w in sessions}
+    options = [None] + list(by_id)
+    with st.form(key):
+        title = st.text_input("Task", value=item["title"] if item else "", key=f"{key}_title")
+        details = st.text_area("Details (optional)", value=item["details"] if item else "", key=f"{key}_details")
+        who = person_select("Assign to", people, f"{key}_who", item["user_id"] if item else None)
+        due = st.date_input("Due date", value=date.fromisoformat(item["due"]) if item else today(), key=f"{key}_due")
+        linked = st.selectbox("For which Family Worship? (optional)", options,
+                              format_func=lambda i: by_id.get(i, "None"), key=f"{key}_worship",
+                              index=options.index(item["worship_id"]) if item and item["worship_id"] in options else 0)
+        if st.form_submit_button("Save changes" if item else "Assign task", type="primary"):
+            def save():
+                db.save_task(title, details, who, due.isoformat(), linked, item["id"] if item else None)
+                if not item:
+                    st.session_state["next_values"] = {f"{key}_title": "", f"{key}_details": ""}
+            attempt(save, "Task saved.")
+
+
+def tasks_page():
+    st.title("Tasks")
+    people = db.users(active_only=True)
+    sessions = list(reversed(db.worship()))
+    tasks = db.tasks()
+    if grown_up:
+        with st.expander("Assign a task", expanded=not tasks):
+            task_form("task_new", people, sessions)
+    open_tab, done_tab = st.tabs(["To do", "Done"])
+    for tab, items, empty in ((open_tab, [t for t in tasks if not t["done_on"]], "No open tasks."),
+                              (done_tab, [t for t in reversed(tasks) if t["done_on"]], "No finished tasks yet.")):
+        with tab:
+            if not items:
+                st.caption(empty)
+            for t in items:
+                with st.container(border=True):
+                    st.markdown(f"**{esc(t['title'])}**")
+                    st.markdown(f"{esc(t['name'])}, {due_text(t)}")
+                    if t["details"]:
+                        st.markdown(esc(t["details"]))
+                    if t["worship_id"]:
+                        st.caption(f"For Family Worship on {day_text(t['held_on'])}: {esc(t['topic'])}")
+                    if grown_up or t["user_id"] == me["id"]:
+                        if t["done_on"]:
+                            if st.button("Open again", key=f"task_undo_{t['id']}"):
+                                attempt(lambda: db.set_task_done(t["id"], ""), "Task opened again.")
+                        elif st.button("Mark as done", key=f"task_done_{t['id']}", type="primary"):
+                            attempt(lambda: db.set_task_done(t["id"], today().isoformat()), "Task done.")
+                    tag_box("task", t["id"])
+                    if grown_up:
+                        with st.expander("Edit"):
+                            keep = people if any(p["id"] == t["user_id"] for p in people) else people + [{"id": t["user_id"], "name": t["name"]}]
+                            task_form(f"task_{t['id']}", keep, sessions, t)
+                            if st.button("Delete task", key=f"task_delete_{t['id']}"):
+                                attempt(lambda: db.delete_task(t["id"]), "Task deleted.")
+
+
+TAG_GROUPS = (  # kind, heading, page to open
+    ("reading", "Bible reading", "reading"), ("note", "My notes", "study"), ("question", "Questions", "reading"),
+    ("worship", "Family Worship", "worship"), ("material", "Materials", "worship"),
+    ("topic", "Suggested topics", "topics"), ("task", "Tasks", "tasks"))
+
+
+def tag_text(kind, item):
+    """Title and detail for one tagged item."""
+    if kind == "note":
+        return item["title"], item["body"]
+    if kind == "question":
+        return item["body"], f"Day {item['day']}: {bible.summary(item['day'])}"
+    if kind == "worship":
+        return item["topic"], day_text(item["held_on"]) + (f"\n{item['notes']}" if item["notes"] else "")
+    if kind == "material":
+        return item["title"], f"From {item['topic']}"
+    if kind == "topic":
+        return item["title"], f"Suggested by {item['name']}" + (f"\n{item['reason']}" if item["reason"] else "")
+    return item["title"], f"{item['name']}, {due_text(item)}"
+
+
+def tags_page():
+    st.title("My Tags")
+    st.caption("Your tags are saved in your account. Other people do not see them in the app.")
+    tags = db.tags(me["id"])
+    if not tags:
+        st.info("No tags yet. Tap My tags on a reading, note, question, topic, material or task to add one.")
+        return
+    items = db.tag_items(me["id"])
+    found = {}
+    for link in db.tagged(me["id"]):
+        if link["kind"] == "reading" or link["item_id"] in items[link["kind"]]:  # Skips deleted items
+            found.setdefault(link["tag_id"], {}).setdefault(link["kind"], []).append(link["item_id"])
+    names = {t["id"]: t["name"] for t in tags}
+    counts = {i: sum(len(v) for v in found.get(i, {}).values()) for i in names}
+    chosen = st.pills("Choose a tag", list(names), format_func=lambda i: f"{esc(names[i])} ({counts[i]})", key="tag_choice")
+    if chosen is None:
+        return
+    st.header(esc(names[chosen]))
+    if not counts[chosen]:
+        st.caption("Nothing has this tag now.")
+    start = date.fromisoformat(db.family_start(DEFAULT_START))
+    for kind, heading, page in TAG_GROUPS:
+        ids = found.get(chosen, {}).get(kind, [])
+        if ids:
+            st.subheader(heading)
+        for item_id in sorted(ids):
+            item = {} if kind == "reading" else items[kind][item_id]
+            with st.container(border=True):
+                if kind == "reading":
+                    title, detail, day = bible.summary(item_id), f"Day {item_id} of the yearly plan", item_id
+                else:
+                    title, detail = tag_text(kind, item)
+                    day = item.get("day")
+                st.markdown(f"**{esc(title)}**")
+                st.markdown(esc(detail))
+                if item.get("url"):
+                    st.link_button("Open link", item["url"], icon=":material/open_in_new:")
+                row = st.container(horizontal=True)
+                if row.button("Go to page", key=f"go_{kind}_{item_id}"):
+                    if day:
+                        st.session_state["family_date"] = bible.day_date(start, day)
+                    st.switch_page(PAGES[page])
+                if row.button("Remove tag", key=f"untag_{kind}_{item_id}"):
+                    attempt(lambda: db.untag(me["id"], chosen, kind, item_id), "Tag removed.")
+    with st.expander("Rename or delete this tag"):
+        with st.form(f"tag_{chosen}"):
+            name = st.text_input("Tag name", value=names[chosen])
+            if st.form_submit_button("Rename"):
+                attempt(lambda: db.rename_tag(me["id"], chosen, name), "Tag renamed.")
+        st.caption("Deleting a tag does not delete the items.")
+        if st.button("Delete tag", key=f"tag_delete_{chosen}"):
+            def delete():
+                db.delete_tag(me["id"], chosen)
+                st.session_state["next_values"] = {"tag_choice": None}
+            attempt(delete, "Tag deleted.")
 
 
 def users_page():
@@ -449,7 +683,7 @@ def users_page():
             if st.form_submit_button("Add user", type="primary"):
                 def add():
                     db.add_user(name, username, group, temp, max(DEFAULT_START, today().isoformat()))
-                    st.session_state["clear_keys"] = ["new_name", "new_username", "new_password"]
+                    st.session_state["next_values"] = {"new_name": "", "new_username": "", "new_password": ""}
                 attempt(add, "User added.")
     with group_tab:
         st.dataframe([{"Group": g["name"], "Access": LEVELS[g["level"]], "Users": g["members"]} for g in groups],
@@ -489,8 +723,8 @@ def account():
 # Start
 if st.session_state.get("flash"):
     st.toast(st.session_state.pop("flash"))
-for field in st.session_state.pop("clear_keys", []):
-    st.session_state.pop(field, None)
+for field, value in st.session_state.pop("next_values", {}).items():
+    st.session_state[field] = value
 
 me = db.user(st.session_state["user_id"]) if "user_id" in st.session_state else None
 if me and (not me["active"] or me["pw"] != st.session_state.get("stamp")):
@@ -511,15 +745,28 @@ if me["must_change"]:
     st.stop()
 
 grown_up = me["level"] in ("admin", "adult")
+MY_TAGS = [t["name"] for t in db.tags(me["id"])]
+ITEM_TAGS = {}
+for link in db.tagged(me["id"]):
+    ITEM_TAGS.setdefault((link["kind"], link["item_id"]), []).append(link["name"])
 PAGES = {
     "home": st.Page(home, title="Home", icon=":material/home:", default=True),
     "study": st.Page(study, title="Personal Study", icon=":material/auto_stories:", url_path="study"),
     "reading": st.Page(reading, title="Family Bible Reading", icon=":material/menu_book:", url_path="reading"),
-    "worship": st.Page(worship, title="Family Worship", icon=":material/family_restroom:", url_path="worship"),
+    "worship": st.Page(worship, title="Schedule", icon=":material/family_restroom:", url_path="worship"),
+    "topics": st.Page(topics_page, title="Suggested Topics", icon=":material/lightbulb:", url_path="topics"),
+    "tasks": st.Page(tasks_page, title="Tasks", icon=":material/task_alt:", url_path="tasks"),
+    "tags": st.Page(tags_page, title="My Tags", icon=":material/sell:", url_path="tags"),
     "account": st.Page(account, title="My Account", icon=":material/settings:", url_path="account"),
 }
 if me["level"] == "admin":
     PAGES["users"] = st.Page(users_page, title="Users", icon=":material/group:", url_path="users")
-page = st.navigation(list(PAGES.values()))
+worship_menu = ("worship", "topics", "tasks")
+last_menu = [k for k in ("tags", "account", "users") if k in PAGES]
+page = st.navigation({
+    "Bible Reading": [PAGES[k] for k in ("home", "study", "reading")],
+    "Family Worship": [PAGES[k] for k in worship_menu],
+    "More": [PAGES[k] for k in last_menu],
+}, expanded=True)
 st.sidebar.button("Sign out", on_click=sign_out, width="stretch")
 page.run()

@@ -1,6 +1,10 @@
 # Family Bible app
 
-Menus: Personal Study, Family Bible Reading, Family Worship, My Account, and Users (admin only).
+Menus: Home, Personal Study, Family Bible Reading, Family Worship (Schedule, Suggested Topics, Tasks), My Tags, My Account, and Users (admin only).
+
+## Update from the first version
+
+Replace `app.py`, `store.py` and `README.md` in GitHub. Keep the same secrets. The new tables are added when the app starts, and your users and saved data stay. If the app shows an error after the update, choose Reboot in the app's menu on Streamlit.
 
 ## Put it online for free
 
@@ -36,6 +40,9 @@ Without `database_url`, the app saves to a test file named `family.db`. Do not u
 | Own yearly reading and private notes | Yes | Yes | Yes |
 | Mark family reading finished, answer questions | Yes | Yes | Yes |
 | Assign readers, add questions, schedule Family Worship | Yes | Yes | No |
+| Suggest topics, see all tasks, create own tags | Yes | Yes | Yes |
+| Mark own tasks done | Yes | Yes | Yes |
+| Assign and edit tasks, mark any task done, schedule a suggested topic | Yes | Yes | No |
 | See kids' Personal Study finished status | Yes | Yes | No |
 | Add and edit users and groups | Yes | No | No |
 
@@ -43,7 +50,8 @@ Without `database_url`, the app saves to a test file named `family.db`. Do not u
 
 - The yearly plan has 3 or 4 chapters a day for 365 days, in Bible order. It starts January 1, 2027. Each person can change their own start date. Admin and adults can change the family one.
 - Bible links open jw.org in English or Tagalog. Each person chooses the language in My Account.
-- Notes are hidden from everyone else in the app. The owner of the Neon account can still see them in the database.
+- Notes and tags are hidden from everyone else in the app. The owner of the Neon account can still see them in the database.
+- Tags are saved in lower case, so "Kindness" and "#kindness" are the same tag.
 - Refreshing the browser signs the user out.
 - Five wrong passwords lock the account for 10 minutes. A password reset unlocks it.
 - To change the time zone, edit `TIMEZONE` at the top of `app.py`.

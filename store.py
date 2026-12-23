@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 
 LEVELS = {"admin": "Admin access", "adult": "Adult access", "kid": "Kid access"}
 MIN_PASSWORD = 8
+TAG_KINDS = ("reading", "note", "question", "worship", "material", "topic", "task")
 MAX_FAILS = 5
 LOCK_MINUTES = 10
 
@@ -29,7 +30,11 @@ CREATE TABLE IF NOT EXISTS questions (id {ID}, day INTEGER NOT NULL, body TEXT N
 CREATE TABLE IF NOT EXISTS answers (question_id INTEGER NOT NULL REFERENCES questions(id) ON DELETE CASCADE, user_id INTEGER NOT NULL REFERENCES users(id), body TEXT NOT NULL, PRIMARY KEY (question_id, user_id));
 CREATE TABLE IF NOT EXISTS worship (id {ID}, held_on TEXT NOT NULL, topic TEXT NOT NULL, leader_id INTEGER REFERENCES users(id), notes TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS parts (id {ID}, worship_id INTEGER NOT NULL REFERENCES worship(id) ON DELETE CASCADE, title TEXT NOT NULL, user_id INTEGER NOT NULL REFERENCES users(id));
-CREATE TABLE IF NOT EXISTS materials (id {ID}, worship_id INTEGER NOT NULL REFERENCES worship(id) ON DELETE CASCADE, title TEXT NOT NULL, url TEXT NOT NULL)
+CREATE TABLE IF NOT EXISTS materials (id {ID}, worship_id INTEGER NOT NULL REFERENCES worship(id) ON DELETE CASCADE, title TEXT NOT NULL, url TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS topics (id {ID}, title TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', url TEXT NOT NULL DEFAULT '', user_id INTEGER NOT NULL REFERENCES users(id), created TEXT NOT NULL, worship_id INTEGER REFERENCES worship(id) ON DELETE SET NULL);
+CREATE TABLE IF NOT EXISTS tasks (id {ID}, title TEXT NOT NULL, details TEXT NOT NULL DEFAULT '', user_id INTEGER NOT NULL REFERENCES users(id), due TEXT NOT NULL, worship_id INTEGER REFERENCES worship(id) ON DELETE SET NULL, done_on TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS tags (id {ID}, user_id INTEGER NOT NULL REFERENCES users(id), name TEXT NOT NULL, UNIQUE (user_id, name));
+CREATE TABLE IF NOT EXISTS tagged (tag_id INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE, kind TEXT NOT NULL, item_id INTEGER NOT NULL, PRIMARY KEY (tag_id, kind, item_id))
 """
 
 
@@ -52,6 +57,23 @@ def check_pw(password, stored):
 def check_new_pw(password):
     if len(password) < MIN_PASSWORD:
         raise Problem(f"Use a password with at least {MIN_PASSWORD} characters.")
+
+
+def clean_link(url):
+    url = (url or "").strip()
+    if url and not re.match(r"https?://\S+$", url):
+        raise Problem("The link must start with https:// and have no spaces.")
+    return url
+
+
+def clean_tag(name):
+    """Tags are lower case, so 'Kindness' and '#kindness' are the same tag."""
+    name = " ".join((name or "").lstrip("# ").lower().split())
+    if not name:
+        raise Problem("Please type a tag.")
+    if len(name) > 30:
+        raise Problem("Keep each tag to 30 characters or fewer.")
+    return name
 
 
 def need(text, label):
@@ -264,7 +286,9 @@ class Store:
         if note_id:
             self.q("UPDATE notes SET title = ?, body = ? WHERE id = ? AND user_id = ?", title, body, note_id, user_id)
         else:
-            self.q("INSERT INTO notes (user_id, created, title, body) VALUES (?, ?, ?, ?)", user_id, today, title, body)
+            row = self.one("INSERT INTO notes (user_id, created, title, body) VALUES (?, ?, ?, ?) RETURNING id", user_id, today, title, body)
+            note_id = row["id"]
+        return note_id
 
     def delete_note(self, user_id, note_id):
         self.q("DELETE FROM notes WHERE id = ? AND user_id = ?", note_id, user_id)
@@ -331,10 +355,100 @@ class Store:
         return self.q("SELECT * FROM materials WHERE worship_id = ? ORDER BY id", worship_id)
 
     def add_material(self, worship_id, title, url):
-        url = need(url, "link")
-        if not re.match(r"https?://\S+$", url):
-            raise Problem("The link must start with https:// and have no spaces.")
+        url = clean_link(need(url, "link"))
         self.q("INSERT INTO materials (worship_id, title, url) VALUES (?, ?, ?)", worship_id, need(title, "material name"), url)
 
     def delete_material(self, material_id):
         self.q("DELETE FROM materials WHERE id = ?", material_id)
+
+    # Suggested topics. A topic is open until it is linked to a Family Worship.
+    def topics(self):
+        return self.q("SELECT t.*, u.name, w.held_on FROM topics t JOIN users u ON u.id = t.user_id "
+                      "LEFT JOIN worship w ON w.id = t.worship_id ORDER BY t.id DESC")
+
+    def add_topic(self, user_id, title, reason, url, today):
+        self.q("INSERT INTO topics (title, reason, url, user_id, created) VALUES (?, ?, ?, ?, ?)",
+               need(title, "topic"), (reason or "").strip(), clean_link(url), user_id, today)
+
+    def delete_topic(self, topic_id):
+        self.q("DELETE FROM topics WHERE id = ?", topic_id)
+
+    def schedule_topic(self, topic_id, held_on, leader_id):
+        """Makes a Family Worship from a suggestion. The reason and link are copied over."""
+        with self.tx() as run:
+            rows = run("SELECT * FROM topics WHERE id = ? AND worship_id IS NULL", topic_id)
+            if not rows:
+                raise Problem("This topic was already scheduled or deleted.")
+            topic = rows[0]
+            new = run("INSERT INTO worship (held_on, topic, leader_id, notes) VALUES (?, ?, ?, ?) RETURNING id",
+                      held_on, topic["title"], leader_id, topic["reason"])[0]["id"]
+            if topic["url"]:
+                run("INSERT INTO materials (worship_id, title, url) VALUES (?, ?, ?)", new, topic["title"], topic["url"])
+            run("UPDATE topics SET worship_id = ? WHERE id = ?", new, topic_id)
+
+    # Tasks
+    def tasks(self):
+        return self.q("SELECT t.*, u.name, w.topic, w.held_on FROM tasks t JOIN users u ON u.id = t.user_id "
+                      "LEFT JOIN worship w ON w.id = t.worship_id ORDER BY t.due, t.id")
+
+    def save_task(self, title, details, user_id, due, worship_id, task_id=None):
+        values = (need(title, "task"), (details or "").strip(), user_id, due, worship_id)
+        if task_id:
+            self.q("UPDATE tasks SET title = ?, details = ?, user_id = ?, due = ?, worship_id = ? WHERE id = ?", *values, task_id)
+        else:
+            self.q("INSERT INTO tasks (title, details, user_id, due, worship_id) VALUES (?, ?, ?, ?, ?)", *values)
+
+    def set_task_done(self, task_id, done_on):
+        """Pass a date when it is done, or an empty text to open it again."""
+        self.q("UPDATE tasks SET done_on = ? WHERE id = ?", done_on, task_id)
+
+    def delete_task(self, task_id):
+        self.q("DELETE FROM tasks WHERE id = ?", task_id)
+
+    # Tags belong to one person. Every query is limited to the owner.
+    def tags(self, user_id):
+        return self.q("SELECT id, name FROM tags WHERE user_id = ? ORDER BY name", user_id)
+
+    def tagged(self, user_id):
+        return self.q("SELECT g.id AS tag_id, g.name, t.kind, t.item_id FROM tagged t JOIN tags g ON g.id = t.tag_id "
+                      "WHERE g.user_id = ? ORDER BY g.name", user_id)
+
+    def set_tags(self, user_id, kind, item_id, names):
+        """Replaces this person's tags on one item. New tags are created. Returns the saved names."""
+        if kind not in TAG_KINDS:
+            raise Problem("This item cannot be tagged.")
+        names = sorted({clean_tag(n) for n in names})
+        with self.tx() as run:
+            if kind == "note" and not run("SELECT id FROM notes WHERE id = ? AND user_id = ?", item_id, user_id):
+                raise Problem("This note was not found.")
+            run("DELETE FROM tagged WHERE kind = ? AND item_id = ? AND tag_id IN (SELECT id FROM tags WHERE user_id = ?)", kind, item_id, user_id)
+            for name in names:
+                run("INSERT INTO tags (user_id, name) VALUES (?, ?) ON CONFLICT DO NOTHING", user_id, name)
+                tag = run("SELECT id FROM tags WHERE user_id = ? AND name = ?", user_id, name)[0]["id"]
+                run("INSERT INTO tagged (tag_id, kind, item_id) VALUES (?, ?, ?) ON CONFLICT DO NOTHING", tag, kind, item_id)
+        return names
+
+    def untag(self, user_id, tag_id, kind, item_id):
+        self.q("DELETE FROM tagged WHERE kind = ? AND item_id = ? AND tag_id IN (SELECT id FROM tags WHERE id = ? AND user_id = ?)",
+               kind, item_id, tag_id, user_id)
+
+    def rename_tag(self, user_id, tag_id, name):
+        name = clean_tag(name)
+        with self.tx() as run:
+            if run("SELECT id FROM tags WHERE user_id = ? AND name = ? AND id <> ?", user_id, name, tag_id):
+                raise Problem("You already have a tag with that name.")
+            run("UPDATE tags SET name = ? WHERE id = ? AND user_id = ?", name, tag_id, user_id)
+
+    def delete_tag(self, user_id, tag_id):
+        self.q("DELETE FROM tags WHERE id = ? AND user_id = ?", tag_id, user_id)
+
+    def tag_items(self, user_id):
+        """Details for everything this person can tag, by kind and id."""
+        return {
+            "note": {r["id"]: r for r in self.notes(user_id)},
+            "question": {r["id"]: r for r in self.q("SELECT * FROM questions")},
+            "worship": {r["id"]: r for r in self.worship()},
+            "material": {r["id"]: r for r in self.q("SELECT m.*, w.topic FROM materials m JOIN worship w ON w.id = m.worship_id")},
+            "topic": {r["id"]: r for r in self.topics()},
+            "task": {r["id"]: r for r in self.tasks()},
+        }
